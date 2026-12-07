@@ -4,6 +4,7 @@
  */
 
 import { appStorage, guestUser, isGuestSession } from '@3gaspo/app-ui/guestSession';
+import { clearAccountOnboarding, startAccountOnboarding } from '@3gaspo/app-ui/accountOnboarding';
 import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
 import { DEFAULT_THEME } from '@3gaspo/app-ui/themePreference';
 import {
@@ -126,6 +127,7 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
       const newUser = { uid: `local-${Date.now()}`, email };
       appStorage.setItem('moody_local_user', JSON.stringify(newUser));
       appStorage.removeItem('moody_local_signed_out');
+      startAccountOnboarding(newUser.uid);
       setUser(newUser);
       return newUser;
     } else {
@@ -135,6 +137,7 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
           uid: result.user.uid,
           email: result.user.email || email
         };
+        startAccountOnboarding(newUser.uid);
         setUser(newUser);
         return newUser;
       } catch (err: any) {
@@ -173,10 +176,12 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
     if (!isFirebaseMode) {
       appStorage.setItem('moody_local_signed_out', 'true');
       appStorage.removeItem('moody_local_user');
+      clearAccountOnboarding();
       setUser(null);
     } else {
       try {
         await fbSignOut(auth!);
+        clearAccountOnboarding();
         setUser(null);
       } catch (err: any) {
         setAuthError(err.message);
