@@ -9,25 +9,31 @@ import { Dialog, DialogActions } from '../components/Dialog';
  */
 
 import React, { useState, useMemo, useId } from 'react';
-import { useData } from '../providers/Providers';
+import { useLocalDay } from '@3gaspo/app-ui/useLocalDay';
+import { useData, useEditor } from '../providers/Providers';
+import type { MoodEntry } from '../types';
 import { ChevronLeft, ChevronRight, MessageSquare, Trash2, X, AlertCircle } from 'lucide-react';
 
 export const CalendarView: React.FC = () => {
   const entryFormId = useId();
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
-  const { moods, entries, saveEntry, deleteEntry } = useData();
+  const { moods, entries, deleteEntry } = useData();
+  const { drafts, pending, edit, discard, commit, keepChanges } = useEditor();
 
   // Current year/month viewed in the calendar (0-indexed month)
-  const [currentDate, setCurrentDate] = useState(() => new Date());
+  const today = useLocalDay();
+  const [browsedMonth, setCurrentDate] = useState<Date | null>(null);
+  const currentDate = browsedMonth ?? today;
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
-  const todayKey = new Intl.DateTimeFormat('en-CA').format(new Date());
+  const todayKey = new Intl.DateTimeFormat('en-CA').format(today);
 
   // Modal active state
   const [activeDateStr, setActiveDateStr] = useState<string | null>(null);
   const [modalMoodId, setModalMoodId] = useState<string | null>(null);
   const [modalNote, setModalNote] = useState('');
+  const [originalEntry, setOriginalEntry] = useState<MoodEntry | undefined>();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   // Move to previous month
@@ -76,26 +82,30 @@ export const CalendarView: React.FC = () => {
     return cells;
   }, [year, month, daysInMonth, firstDayIndex, entries]);
 
-  // Format month title
-
   // Open modal for day
-  const handleDayClick = (dateStr: string, entry: any) => {
+  const handleDayClick = (dateStr: string, entry: MoodEntry | null) => {
     setSaveError('');
     setActiveDateStr(dateStr);
-    setModalMoodId(entry?.moodId || null);
-    setModalNote(entry?.note || '');
+    const draft = drafts[dateStr];
+    setModalMoodId(draft ? draft.moodId : entry?.moodId ?? null);
+    setModalNote(draft?.note ?? entry?.note ?? '');
+    setOriginalEntry(draft ? draft.origin.entry : entry ?? undefined);
     setShowDeleteConfirm(false);
   };
 
-  // Save changes from modal
+  const updateFields = (moodId: string | null, note: string) => {
+    if (!activeDateStr) return;
+    setModalMoodId(moodId);
+    setModalNote(note);
+    edit(activeDateStr, { moodId, note }, originalEntry);
+  };
+
   const handleSaveChanges = async () => {
     if (!activeDateStr || saving) return;
-    setSaveError(''); setSaving(true);
+    setSaveError('');
+    setSaving(true);
     try {
-      await saveEntry(activeDateStr, modalMoodId, modalNote);
-      setActiveDateStr(null);
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Could not save. Try again.');
+      if (await commit(activeDateStr)) setActiveDateStr(null);
     } finally { setSaving(false); }
   };
 
@@ -104,7 +114,8 @@ export const CalendarView: React.FC = () => {
     if (!activeDateStr || saving) return;
     setSaveError(''); setSaving(true);
     try {
-      await deleteEntry(activeDateStr);
+      await deleteEntry(activeDateStr, originalEntry);
+      discard(activeDateStr);
       setActiveDateStr(null);
       setShowDeleteConfirm(false);
     } catch (err) {
@@ -120,6 +131,13 @@ export const CalendarView: React.FC = () => {
           Calendar
         </h1>
       </div>
+
+      {Object.keys(drafts).sort().reverse().map(date => (
+        <button type="button" key={date} className="ui-button ui-button-secondary w-full"
+          onClick={() => handleDayClick(date, entries[date] ?? null)}>
+          Resume draft · {formatDate(date, 'short')}
+        </button>
+      ))}
 
       {/* Calendar Controls & Month selector */}
       <div className="ui-calendar-card" id="calendar-card">
@@ -141,8 +159,8 @@ export const CalendarView: React.FC = () => {
 
             const { day, dateStr, entry } = cell;
             const mood = entry?.moodId ? moods.find(m => m.id === entry.moodId) : null;
-            const hasNote = !!entry?.note;
-            const dayLabel = [formatDate(dateStr, 'full'), mood && `Mood: ${mood.name}`, hasNote && 'Note available'].filter(Boolean).join(', ');
+            const hasNote = !!entry?.note || !!drafts[dateStr];
+            const dayLabel = [formatDate(dateStr, 'full'), mood && `Mood: ${mood.name}`, drafts[dateStr] ? 'Draft' : hasNote && 'Note available'].filter(Boolean).join(', ');
 
             return (
               <ActionButton
@@ -205,7 +223,7 @@ export const CalendarView: React.FC = () => {
                     <ActionButton
                       type="button"
                       key={mood.id}
-                      onClick={() => setModalMoodId(mood.id)}
+                      onClick={() => updateFields(mood.id, modalNote)}
                       style={{
                         backgroundColor: isSel ? `${mood.color}25` : undefined,
                         borderColor: isSel ? mood.color : 'transparent'
@@ -226,7 +244,7 @@ export const CalendarView: React.FC = () => {
               {modalMoodId && (
                 <ActionButton
                   type="button"
-                  onClick={() => setModalMoodId(null)}
+                  onClick={() => updateFields(null, modalNote)}
                   className="flex items-center space-x-1.5 text-xs text-red-500 font-semibold bg-red-500/10 px-3 py-1.5 rounded-full hover:bg-red-500/20 transition-transform cursor-pointer mt-2"
                 >
                   <X className="w-3 h-3" />
@@ -237,12 +255,13 @@ export const CalendarView: React.FC = () => {
 
             {/* Edit note */}
             <div className="space-y-2">
-              <label className="ui-field-label text-[10px] font-bold uppercase tracking-widest text-ui-muted block">
+              <label htmlFor={entryFormId + '-note'} className="ui-field-label text-[10px] font-bold uppercase tracking-widest text-ui-muted block">
                 Note
               </label>
               <textarea
+                id={entryFormId + '-note'}
                 value={modalNote}
-                onChange={(e) => setModalNote(e.target.value)}
+                onChange={(e) => updateFields(modalMoodId, e.target.value)}
                 placeholder="Write something about this day..."
                 rows={3}
                 className="ui-field w-full p-4 text-base rounded-2xl bg-ui-section border border-ui-ink/10 text-ui-text placeholder-ui-ink/40 focus:outline-none focus:ring-2 focus:ring-ui-ink/20 resize-none shadow-sm"
@@ -250,11 +269,27 @@ export const CalendarView: React.FC = () => {
             </div>
 
             {/* Actions */}
-            {saveError && <p role="alert" className="ui-error">{saveError}</p>}
+            {(saveError || drafts[activeDateStr]?.error) && (
+              <div role="alert" className="ui-error">
+                {saveError || drafts[activeDateStr]?.error}
+                <p className="whitespace-pre-wrap break-words">Saved note: {entries[activeDateStr]?.note || 'None'}</p>
+                {!saveError && drafts[activeDateStr]?.conflict && entries[activeDateStr] && <>
+                  <p>Saved mood: {moods.find(m => m.id === entries[activeDateStr].moodId)?.name ?? 'None'}</p>
+                  <button type="button" disabled={saving || !!pending[activeDateStr]}
+                    className="ui-button ui-button-secondary" onClick={() => {
+                      const saved = entries[activeDateStr];
+                      const next = keepChanges(activeDateStr, saved);
+                      setOriginalEntry(saved);
+                      setModalNote(next.note);
+                      setModalMoodId(next.moodId);
+                    }}>Keep my changes for review</button>
+                </>}
+              </div>
+            )}
             <DialogActions form={entryFormId}>
               {/* Save changes */}
               <ActionButton
-                type="submit" disabled={saving}
+                type="submit" disabled={saving || !!pending[activeDateStr]}
                 className="ui-button ui-button-primary flex-1 py-3.5 px-4 rounded-2xl font-bold text-ui-primary-text bg-ui-primary hover:bg-ui-primary-hover transition-all cursor-pointer shadow-md text-center"
               >
                 Save
@@ -290,7 +325,7 @@ export const CalendarView: React.FC = () => {
 
               {/* Cancel */}
               <ActionButton
-                onClick={() => setActiveDateStr(null)}
+                onClick={() => { discard(activeDateStr); setActiveDateStr(null); }}
                 className="ui-button ui-button-secondary py-3.5 px-4 rounded-2xl font-bold text-ui-ink/70 bg-ui-section hover:bg-black/10 dark:hover:bg-white/10 transition-all cursor-pointer text-center"
               >
                 Cancel

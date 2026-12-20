@@ -108,6 +108,10 @@ Les humeurs par défaut sont ajoutées à la première connexion. Les suppressio
 
 Une note en cours de saisie reste prioritaire sur le retour d’une sauvegarde plus ancienne. Les écritures de note et d’humeur sont ordonnées ; les brouillons restent associés à leur date lors du passage à minuit. Les réglages signalent les échecs de sauvegarde avec Retry, sans recharger la page.
 
+Home et Calendar partagent les brouillons par date en mémoire dans l’onglet. Après minuit, utiliser **Resume draft** dans Calendar. Fermer le dialogue conserve la saisie. Cancel l’abandonne. Un rechargement, une déconnexion ou une réinitialisation efface les brouillons de cette session.
+
+En local et dans les transactions Firestore, [le journal](src/lib/journal.ts) fusionne la note et l’humeur indépendamment. Deux modifications incompatibles restent visibles. **Keep my changes for review** permet de comparer et reprendre sa proposition avant un nouveau **Save**. La suppression vérifie aussi la version ouverte. Voir les [tests du journal](tests/journal.test.ts).
+
 ## Interface partagée
 
 L’application utilise `@3gaspo/app-ui`, actuellement en version 0.1.23, pour la navigation, les titres, dialogues, formulaires, commandes, retours d’état et formats visibles. Inter et Source Sans 3 sont hébergées avec l’application. Source Sans 3 sert au titre portant le nom de l’app, et Inter au reste de l’interface. Les dates affichées utilisent `en-GB` et les heures le format 24 h ; les formats de stockage et d’export restent propres à l’application.

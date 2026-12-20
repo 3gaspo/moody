@@ -16,6 +16,7 @@ import {
   DataProviderInterface
 } from '../types';
 import { firebaseReady, auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { changeJournal, changeEntry, EntryConflict, entryFields, journalKey, readJournal, type EntryFields } from '../lib/journal';
 import {
   onAuthStateChanged,
   createUserWithEmailAndPassword,
@@ -27,6 +28,7 @@ import {
   collection,
   doc,
   onSnapshot,
+  runTransaction,
   query,
   orderBy,
   getDocs,
@@ -54,9 +56,112 @@ export const useData = () => {
   return context;
 };
 
+type Draft = EntryFields & {
+  revision: number;
+  origin: { entry?: MoodEntry };
+  error?: string;
+  conflict?: boolean;
+};
+
+// One instance per authenticated session and tab, shared by Home and Calendar.
+function useJournalEditor() {
+  const { saveEntry } = useData();
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [pending, setPending] = useState<Record<string, number>>({});
+  const revision = React.useRef(0);
+  const writes = React.useRef(new Map<string, { revision: number; result: Promise<boolean> }>());
+  const active = React.useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  function edit(date: string, fields: EntryFields, original: MoodEntry | undefined) {
+    const draft: Draft = { ...fields, revision: ++revision.current, origin: drafts[date]?.origin ?? { entry: original } };
+    setDrafts(all => ({ ...all, [date]: draft }));
+    return draft;
+  }
+
+  // Rebase only after the user has seen the saved version and chosen their edits.
+  // Saving still compares against this exact version in case it changes again.
+  function keepChanges(date: string, saved: MoodEntry) {
+    const draft = drafts[date];
+    const before = entryFields(draft.origin.entry);
+    const next: Draft = {
+      revision: ++revision.current, origin: { entry: saved },
+      note: draft.note.trim() === before.note ? saved.note : draft.note,
+      moodId: draft.moodId === before.moodId ? saved.moodId : draft.moodId,
+    };
+    setDrafts(all => ({ ...all, [date]: next }));
+    return next;
+  }
+
+  function discard(date: string) {
+    setDrafts(all => {
+      const next = { ...all };
+      delete next[date];
+      return next;
+    });
+  }
+
+  function commit(date: string, draft = drafts[date]): Promise<boolean> {
+    if (!draft) return Promise.resolve(true);
+    const prior = writes.current.get(date);
+    if (prior?.revision === draft.revision) return prior.result;
+    setPending(all => ({ ...all, [date]: draft.revision }));
+    const result = (prior?.result ?? Promise.resolve()).then(async () => {
+      if (!active.current) return false;
+      const previous = draft.origin.entry;
+      const requested = entryFields(previous);
+      // A newer revision may share an earlier in-flight edit. Only rebase fields we submitted.
+      const saved = await saveEntry(date, draft.moodId, draft.note, previous);
+      draft.origin.entry = saved && {
+        ...saved,
+        moodId: draft.moodId === requested.moodId ? requested.moodId : saved.moodId,
+        note: draft.note.trim() === requested.note ? requested.note : saved.note,
+      };
+      setDrafts(all => {
+        if (all[date]?.revision !== draft.revision) return all;
+        const next = { ...all };
+        delete next[date];
+        return next;
+      });
+      return true;
+    }).catch(error => {
+      const message = error instanceof EntryConflict ? error.message : 'Could not save entry. Try again.';
+      setDrafts(all => all[date]?.revision !== draft.revision ? all
+        : { ...all, [date]: { ...draft, error: message, conflict: error instanceof EntryConflict } });
+      return false;
+    }).finally(() => {
+      if (writes.current.get(date)?.revision === draft.revision) {
+        writes.current.delete(date);
+        setPending(all => ({ ...all, [date]: 0 }));
+      }
+    });
+    writes.current.set(date, { revision: draft.revision, result });
+    return result;
+  }
+
+  return { drafts, pending, edit, discard, commit, keepChanges };
+}
+
+const EditorContext = createContext<ReturnType<typeof useJournalEditor> | null>(null);
+function JournalEditor({ children }: { children: React.ReactNode }) {
+  const editor = useJournalEditor();
+  return <EditorContext.Provider value={editor}>{children}</EditorContext.Provider>;
+}
+export function useEditor() {
+  const editor = useContext(EditorContext);
+  if (!editor) throw Error('Missing journal editor');
+  return editor;
+}
+
 export const Providers: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // --- AUTH STATE ---
   const [user, setUser] = useState<UserSession | null>(null);
+  const session = React.useRef(user);
+  session.current = user;
+  const [journalGeneration, resetEditor] = useState(0);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionLoadError, setSessionLoadError] = useState(false);
@@ -225,7 +330,7 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
         // Local Database initialization & sync
         const uid = user.uid;
         const moodsKey = `moody_moods_${uid}`;
-        const entriesKey = `moody_entries_${uid}`;
+        const entriesKey = journalKey(uid);
         const settingsKey = `moody_settings_${uid}`;
 
         // Initialize Settings
@@ -250,13 +355,23 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
         setMoods(localMoods);
 
         // Initialize Entries
-        let localEntries: Record<string, MoodEntry> = {};
-        const savedEntries = appStorage.getItem(entriesKey);
-        if (savedEntries) {
-          localEntries = JSON.parse(savedEntries);
-        }
-        setEntries(localEntries);
+        setEntries(readJournal(uid));
         setDataLoading(false);
+
+        if (!isGuestSession) {
+          const syncJournal = (event: StorageEvent) => {
+            if (event.storageArea !== localStorage || (event.key !== entriesKey && event.key !== moodsKey && event.key !== null)) return;
+            try {
+              if (event.key === entriesKey || event.key === null) setEntries(readJournal(uid));
+              if (event.key === moodsKey || event.key === null) setMoods(JSON.parse(appStorage.getItem(moodsKey) ?? '[]'));
+            } catch (error) {
+              console.error('Could not reload Moody data:', error);
+              setDataError('Could not load data.');
+            }
+          };
+          window.addEventListener('storage', syncJournal);
+          return () => window.removeEventListener('storage', syncJournal);
+        }
       } catch (error) {
         console.error("Could not load Moody data:", error);
         setDataError("Could not load data.");
@@ -401,30 +516,17 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
 
     if (!isFirebaseMode) {
       const moodsKey = `moody_moods_${uid}`;
-      const entriesKey = `moody_entries_${uid}`;
-
-      // 1. Filter out the deleted mood
-      const remainingMoods = moods
-        .filter(m => m.id !== id)
-        .map((m, index) => ({ ...m, order: index })); // Reorder deterministically
-
-      appStorage.setItem(moodsKey, JSON.stringify(remainingMoods));
-
-      // 2. Set affected entries' moodId to null gracefully
-      const updatedEntries = { ...entries };
-      Object.keys(updatedEntries).forEach(date => {
-        if (updatedEntries[date].moodId === id) {
-          updatedEntries[date] = {
-            ...updatedEntries[date],
-            moodId: null,
-            updatedAt: new Date().toISOString()
-          };
+      setEntries(await changeJournal(uid, current => {
+        const savedMoods: Mood[] = JSON.parse(appStorage.getItem(moodsKey) ?? '[]');
+        const remainingMoods = savedMoods.filter(mood => mood.id !== id)
+          .map((mood, order) => ({ ...mood, order }));
+        const updatedAt = new Date().toISOString();
+        for (const [date, entry] of Object.entries(current)) {
+          if (entry.moodId === id) current[date] = { ...entry, moodId: null, updatedAt };
         }
-      });
-      appStorage.setItem(entriesKey, JSON.stringify(updatedEntries));
-
-      setMoods(remainingMoods);
-      setEntries(updatedEntries);
+        appStorage.setItem(moodsKey, JSON.stringify(remainingMoods));
+        setMoods(remainingMoods);
+      }));
     } else {
       try {
         const writes: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
@@ -464,65 +566,38 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
     }
   };
 
-  const saveEntry = async (date: string, moodId: string | null, note: string): Promise<void> => {
-    if (!user) return;
+  const writeEntry = async (date: string, previous?: MoodEntry, fields?: EntryFields) => {
+    if (!user || session.current !== user) throw new Error('Session changed.');
     const uid = user.uid;
-
-    const trimmedNote = note.trim();
-    // Prefer deletion if both mood and note are empty/cleared
-    if (moodId === null && trimmedNote === '') {
-      await deleteEntry(date);
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const existingEntry = entries[date];
-
-    const newEntry: MoodEntry = {
-      id: date,
-      date,
-      moodId,
-      note: trimmedNote,
-      createdAt: existingEntry ? existingEntry.createdAt : now,
-      updatedAt: now
-    };
-
     if (!isFirebaseMode) {
-      const entriesKey = `moody_entries_${uid}`;
-      const updatedEntries = {
-        ...entries,
-        [date]: newEntry
-      };
-      appStorage.setItem(entriesKey, JSON.stringify(updatedEntries));
-      setEntries(updatedEntries);
-    } else {
-      const { doc, setDoc } = await import('firebase/firestore');
-      try {
-        await setDoc(doc(db!, 'users', uid, 'entries', date), newEntry);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${uid}/entries/${date}`);
-      }
+      let saved: MoodEntry | undefined;
+      const journal = await changeJournal(uid, current => {
+        if (session.current !== user) throw new Error('Session changed.');
+        saved = changeEntry(date, current[date], previous, fields);
+        if (saved) current[date] = saved;
+        else delete current[date];
+      });
+      if (session.current === user) setEntries(journal);
+      return saved;
     }
+    const ref = doc(db!, 'users', uid, 'entries', date);
+    return runTransaction(db!, async tx => {
+      const snapshot = await tx.get(ref);
+      if (session.current !== user) throw new Error('Session changed.');
+      const current = snapshot.data() as MoodEntry | undefined;
+      const next = changeEntry(date, current, previous, fields);
+      if (next !== current) {
+        if (next) tx.set(ref, next);
+        else tx.delete(ref);
+      }
+      return next;
+    });
   };
 
-  const deleteEntry = async (date: string): Promise<void> => {
-    if (!user) return;
-    const uid = user.uid;
-
-    if (!isFirebaseMode) {
-      const entriesKey = `moody_entries_${uid}`;
-      const updatedEntries = { ...entries };
-      delete updatedEntries[date];
-      appStorage.setItem(entriesKey, JSON.stringify(updatedEntries));
-      setEntries(updatedEntries);
-    } else {
-      const { doc, deleteDoc } = await import('firebase/firestore');
-      try {
-        await deleteDoc(doc(db!, 'users', uid, 'entries', date));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, `users/${uid}/entries/${date}`);
-      }
-    }
+  const saveEntry: DataProviderInterface['saveEntry'] = (date, moodId, note, previous) =>
+    writeEntry(date, previous, { moodId, note });
+  const deleteEntry: DataProviderInterface['deleteEntry'] = async (date, previous) => {
+    await writeEntry(date, previous);
   };
 
   const resetMoods = async (): Promise<void> => {
@@ -592,9 +667,9 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
     const uid = user.uid;
 
     if (!isFirebaseMode) {
-      const entriesKey = `moody_entries_${uid}`;
-      appStorage.setItem(entriesKey, JSON.stringify({}));
-      setEntries({});
+      setEntries(await changeJournal(uid, current => {
+        for (const date of Object.keys(current)) delete current[date];
+      }));
     } else {
       try {
         const querySnapshot = await getDocs(collection(db!, 'users', uid, 'entries'));
@@ -637,15 +712,16 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
 
     if (!isFirebaseMode) {
       const moodsKey = `moody_moods_${uid}`;
-      const entriesKey = `moody_entries_${uid}`;
       const settingsKey = `moody_settings_${uid}`;
 
-      appStorage.setItem(moodsKey, JSON.stringify(reseededMoods));
-      appStorage.setItem(entriesKey, JSON.stringify({}));
-      appStorage.setItem(settingsKey, JSON.stringify({ theme: DEFAULT_THEME }));
+      const emptyJournal = await changeJournal(uid, current => {
+        appStorage.setItem(moodsKey, JSON.stringify(reseededMoods));
+        appStorage.setItem(settingsKey, JSON.stringify({ theme: DEFAULT_THEME }));
+        for (const date of Object.keys(current)) delete current[date];
+      });
 
       setMoods(reseededMoods);
-      setEntries({});
+      setEntries(emptyJournal);
       setSettings({ theme: DEFAULT_THEME });
     } else {
       try {
@@ -723,14 +799,16 @@ export const Providers: React.FC<{ children: React.ReactNode }> = ({ children })
     saveEntry,
     deleteEntry,
     updateThemeSetting,
-    clearHistory,
-    resetAll
-  }), [moods, entries, dataLoading, dataError, settings]);
+    clearHistory: async () => { await clearHistory(); if (session.current === user) resetEditor(n => n + 1); },
+    resetAll: async () => { await resetAll(); if (session.current === user) resetEditor(n => n + 1); }
+  }), [user, moods, entries, dataLoading, dataError, settings]);
 
   return (
     <AuthContext.Provider value={authValue}>
       <DataContext.Provider value={dataValue}>
-        {children}
+        <React.Fragment key={JSON.stringify([isFirebaseMode, user?.uid, journalGeneration])}>
+          <JournalEditor>{children}</JournalEditor>
+        </React.Fragment>
       </DataContext.Provider>
     </AuthContext.Provider>
   );

@@ -62,8 +62,8 @@ export interface DataProviderInterface {
   resetMoods: () => Promise<void>;
   
   // Entry mutations
-  saveEntry: (date: string, moodId: string | null, note: string) => Promise<void>;
-  deleteEntry: (date: string) => Promise<void>;
+  saveEntry: (date: string, moodId: string | null, note: string, previous?: MoodEntry) => Promise<MoodEntry | undefined>;
+  deleteEntry: (date: string, previous?: MoodEntry) => Promise<void>;
   
   // App-level actions
   updateThemeSetting: (theme: 'light' | 'dark') => Promise<void>;

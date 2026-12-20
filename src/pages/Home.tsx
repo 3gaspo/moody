@@ -7,96 +7,38 @@ import { StateFeedback } from '../components/StateFeedback';
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
-import { useData } from '../providers/Providers';
+import React from 'react';
+import { useData, useEditor } from '../providers/Providers';
+import { entryFields } from '../lib/journal';
 import { Smile, X, MessageSquare, Save } from 'lucide-react';
 
 export const Home: React.FC<{ onNavigateToSettings: () => void }> = ({ onNavigateToSettings }) => {
-  const { moods, entries, saveEntry, deleteEntry, loading } = useData();
+  const { moods, entries, loading } = useData();
+  const { drafts, pending, edit, commit, discard, keepChanges } = useEditor();
   const today = useLocalDay();
-  const [drafts, setDrafts] = useState<Record<string, { value: string; revision: number; acknowledged: boolean }>>({});
-  const revision = useRef(0);
-  const writes = useRef(Promise.resolve());
-  const inFlight = useRef(new Map<string, Promise<void>>());
-  const [pending, setPending] = useState(0);
-  const isSavingNote = pending > 0;
-  const [saveError, setSaveError] = useState<string | null>(null);
-
-  // Get local date YYYY-MM-DD
-  const getTodayDateString = () => {
-    const d = today;
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}`;
-  };
-
-  const todayStr = getTodayDateString();
+  const todayStr = new Intl.DateTimeFormat('en-CA').format(today);
   const todayEntry = entries[todayStr];
-  const selectedMoodId = todayEntry?.moodId || null;
-  const currentMood = moods.find(m => m.id === selectedMoodId);
   const draft = drafts[todayStr];
-  const note = draft?.value ?? todayEntry?.note ?? '';
-  const desiredMood = useRef({ date: todayStr, id: selectedMoodId });
-  if (desiredMood.current.date !== todayStr || !pending) desiredMood.current = { date: todayStr, id: selectedMoodId };
-
-  // Accept the saved snapshot only after it acknowledges this exact draft.
-  // Older snapshots and unrelated entry updates cannot replace active typing.
-  useEffect(() => {
-    if (!draft?.acknowledged || draft.value.trim() !== (todayEntry?.note ?? '')) return;
-    setDrafts(previous => {
-      if (previous[todayStr] !== draft) return previous;
-      const next = { ...previous }; delete next[todayStr]; return next;
-    });
-  }, [todayStr, todayEntry?.note, draft]);
-
+  const note = draft?.note ?? todayEntry?.note ?? '';
+  const selectedMoodId = todayEntry?.moodId ?? null;
+  const currentMood = moods.find(m => m.id === selectedMoodId);
+  const isSavingNote = !!pending[todayStr];
+  const saveError = draft?.error;
   const setNote = (value: string) => {
-    const nextRevision = ++revision.current;
-    setDrafts(previous => ({ ...previous, [todayStr]: { value, revision: nextRevision, acknowledged: false } }));
+    const fields = { moodId: draft ? draft.moodId : selectedMoodId, note: value };
+    if (!isSavingNote && fields.moodId === selectedMoodId && value === entryFields(todayEntry).note) discard(todayStr);
+    else edit(todayStr, fields, todayEntry);
   };
-
-  const writeEntry = (moodId: string | null): Promise<void> => {
-    const date = todayStr, value = note, draftRevision = draft?.revision;
-    const key = JSON.stringify([date, moodId, value]);
-    const existing = inFlight.current.get(key);
-    if (existing) return existing;
-    setSaveError(null);
-    setPending(count => count + 1);
-    const write = writes.current.then(() => saveEntry(date, moodId, value));
-    const observed = write.then(() => {
-      setDrafts(previous => previous[date]?.revision === draftRevision && draftRevision !== undefined
-        ? { ...previous, [date]: { ...previous[date], acknowledged: true } } : previous);
-    }, () => {
-      setSaveError('Could not save entry. Try again.');
-    }).finally(() => {
-      inFlight.current.delete(key);
-      setPending(count => count - 1);
-    });
-    writes.current = observed;
-    inFlight.current.set(key, observed);
-    return observed;
+  const handleMoodSelect = async (moodId: string | null) => {
+    await commit(todayStr, edit(todayStr, { moodId, note }, todayEntry));
   };
-
-  // Handle tap on mood color button
-  const handleMoodSelect = async (moodId: string) => {
-    desiredMood.current = { date: todayStr, id: moodId };
-    await writeEntry(moodId);
-  };
-
-  // Clear mood for today
-  const handleClearMood = async () => {
-    desiredMood.current = { date: todayStr, id: null };
-    await writeEntry(null);
-  };
-
-  // Save note separately if needed (auto-saves on blur or save button)
+  const handleClearMood = () => handleMoodSelect(null);
   const handleSaveNote = async () => {
-    if (note.trim() === (todayEntry?.note ?? '') && !saveError) return;
-    await writeEntry(desiredMood.current.id);
+    if (draft && !draft.error) await commit(todayStr, draft);
   };
 
   const getTodayFormatted = () => {
-    return formatDate(new Date(), 'full');
+    return formatDate(today, 'full');
   };
 
   return (
@@ -112,7 +54,15 @@ export const Home: React.FC<{ onNavigateToSettings: () => void }> = ({ onNavigat
       </p>
 
       {/* Main card showing current mood state when selected */}
-      {saveError && <StateFeedback kind="error" title={saveError} />}
+      {saveError && <StateFeedback kind="error" title={saveError}>
+        <p className="whitespace-pre-wrap break-words">Saved note: {todayEntry?.note || 'None'}</p>
+        {draft?.conflict && todayEntry && <>
+          <p>Saved mood: {currentMood?.name ?? 'None'} · Draft mood: {moods.find(m => m.id === draft.moodId)?.name ?? 'None'}</p>
+          <button type="button" disabled={isSavingNote} className="ui-button ui-button-secondary"
+            onClick={() => keepChanges(todayStr, todayEntry)}>Keep my changes for review</button>
+        </>}
+        <button type="button" disabled={isSavingNote} className="ui-button ui-button-secondary" onClick={() => discard(todayStr)}>Discard draft</button>
+      </StateFeedback>}
       {currentMood && (
         <div 
           className="mood-status shadow-sm border border-black/[0.03] dark:border-white/[0.03]"
@@ -210,9 +160,9 @@ export const Home: React.FC<{ onNavigateToSettings: () => void }> = ({ onNavigat
               Daily Note
             </h3>
           </div>
-          {note.trim() !== (todayEntry?.note || '') && (
+          {draft && (
             <ActionButton
-              onClick={handleSaveNote}
+              onClick={async () => { await commit(todayStr); }}
               disabled={isSavingNote}
               className="ui-button flex items-center space-x-1 text-xs font-bold text-ui-ink bg-ui-section px-3 py-1.5 rounded-full hover:bg-ui-ink/10 disabled:opacity-50 transition-transform cursor-pointer"
               id="save-note-btn"

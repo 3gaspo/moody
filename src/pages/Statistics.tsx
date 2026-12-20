@@ -6,6 +6,7 @@ import { StateFeedback } from '../components/StateFeedback';
  */
 
 import React, { useMemo, useState } from 'react';
+import { useLocalDay } from '@3gaspo/app-ui/useLocalDay';
 import { useData } from '../providers/Providers';
 import { BarChart3 } from 'lucide-react';
 import { MoodEntry, Mood } from '../types';
@@ -23,7 +24,7 @@ export const Statistics: React.FC = () => {
   const [metric, setMetric] = useState<'current' | 'average'>('current');
 
   // Helper: Get local date objects and boundaries
-  const now = new Date();
+  const now = useLocalDay();
   const currentYear = now.getFullYear();
   const currentMonth = now.getMonth(); // 0-indexed
 
